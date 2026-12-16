@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PostureGuard — Real-Time Shoulder Posture Monitor</title>
+  <link rel="stylesheet" href="css/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">PostureGuard</span>
+    </div>
+    <span class="privacy-pill">100% Local Camera Processing</span>
+  </header>
+
+  <main class="container">
+    <!-- PHASE 1: ONBOARDING INSTRUCTIONS & CALIBRATION VIEW -->
+    <section id="setup-view" class="view">
+      <div class="setup-grid">
+        <div class="card instructions-card">
+          <span class="step-badge">Step 1 of 1 — Calibration</span>
+          <h1>Set Your Good Posture</h1>
+          <p class="subtitle">
+            Before monitoring starts, sit comfortably in your ideal upright posture so PostureGuard can learn your personal shoulder baseline.
+          </p>
+
+          <ol class="instruction-list">
+            <li>
+              <strong>Sit upright:</strong> Rest your lower back against the chair and keep your spine tall.
+            </li>
+            <li>
+              <strong>Level your shoulders:</strong> Relax both shoulders back and down—avoid hunching or leaning to one side.
+            </li>
+            <li>
+              <strong>Stay in frame:</strong> Make sure both shoulders are clearly visible inside the camera view.
+            </li>
+            <li>
+              <strong>Move naturally later:</strong> Head turns and moving closer or farther from the camera will <em>not</em> trigger false alerts—only slouching or dropping your shoulders will.
+            </li>
+          </ol>
+
+          <div class="privacy-note">
+            <strong>Privacy first:</strong> Video frames are analyzed locally in your browser using MediaPipe Pose and are never uploaded or recorded.
+          </div>
+
+          <div id="setup-error" class="alert-box hidden" role="alert"></div>
+
+          <div id="calibration-box" class="calibration-box hidden" aria-live="polite">
+            <div class="progress-track">
+              <div id="calibration-bar" class="progress-fill"></div>
+            </div>
+            <p id="calibration-text" class="calibration-text">Preparing camera...</p>
+          </div>
+
+          <button id="btn-set-posture" class="btn btn-primary btn-lg" type="button">
+            Set Good Posture
+          </button>
+        </div>
+
+        <div class="card camera-card">
+          <div id="setup-video-wrap" class="video-stage">
+            <video id="setup-video" class="mirrored" playsinline muted></video>
+            <canvas id="setup-canvas" class="overlay-canvas mirrored"></canvas>
+            <div id="camera-placeholder" class="camera-placeholder">
+              <div class="camera-icon" aria-hidden="true">
+                <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <path d="M23 7l-7 5 7 5V7z" />
+                  <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+                </svg>
+              </div>
+              <p>Click <strong>Set Good Posture</strong> to turn on your webcam and calibrate.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PHASE 2: LIVE MONITORING VIEW (INSTRUCTIONS HIDDEN, RESET BUTTON ALONGSIDE) -->
+    <section id="monitoring-view" class="view hidden">
+      <div id="status-banner" class="status-banner" data-tone="good" role="status" aria-live="polite">
+        <span class="status-indicator" aria-hidden="true"></span>
+        <div class="status-copy">
+          <h2 id="status-title">Good Posture</h2>
+          <p id="status-detail">Shoulders aligned — head movement &amp; camera distance are ignored.</p>
+        </div>
+      </div>
+
+      <div class="monitor-grid">
+        <div class="card camera-card">
+          <div class="video-stage">
+            <video id="monitor-video" class="mirrored" playsinline muted></video>
+            <canvas id="monitor-canvas" class="overlay-canvas mirrored"></canvas>
+
+            <div id="absence-overlay" class="absence-overlay hidden" role="alert">
+              <div class="absence-badge">Not Visible in Camera Frame</div>
+              <p>You have been outside the camera frame for over 5 seconds. Return to resume posture monitoring.</p>
+            </div>
+          </div>
+        </div>
+
+        <aside class="monitor-sidebar">
+          <div class="card metrics-card">
+            <h3>Live Session</h3>
+            <div class="metric-row">
+              <span class="metric-label">Posture Score</span>
+              <span id="metric-score" class="metric-value">100%</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Session Time</span>
+              <span id="metric-time" class="metric-value">00:00</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Next Eye Break</span>
+              <span id="metric-break" class="metric-value">20:00</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Shoulder Tilt</span>
+              <span id="metric-tilt" class="metric-value">0.0°</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Shoulder Shift</span>
+              <span id="metric-drop" class="metric-value">0%</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Sensitivity</span>
+              <select id="select-sensitivity" class="sensitivity-select" aria-label="Posture sensitivity">
+                <option value="low">Low</option>
+                <option value="medium" selected>Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="card controls-card">
+            <button id="btn-reset-posture" class="btn btn-primary btn-block" type="button">
+              Reset Good Posture
+            </button>
+            <button id="btn-break" class="btn btn-secondary btn-block" type="button">
+              I Took a Break
+            </button>
+            <button id="btn-mute" class="btn btn-ghost btn-block" type="button" aria-pressed="false">
+              Sound: On
+            </button>
+            <button id="btn-end-session" class="btn btn-danger btn-block" type="button">
+              End Session &amp; Report
+            </button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- PHASE 3: SESSION REPORT & VISUALIZATION VIEW -->
+    <section id="report-view" class="view hidden">
+      <div class="card report-header-card">
+        <div>
+          <span class="step-badge">Session Summary</span>
+          <h1>PostureGuard Report</h1>
+        </div>
+        <div class="report-actions">
+          <button id="btn-export-csv" class="btn btn-secondary" type="button">Export CSV</button>
+          <button id="btn-new-session" class="btn btn-primary" type="button">Start New Session</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="card kpi-card">
+          <span class="kpi-label">Posture Score</span>
+          <span id="report-score" class="kpi-value">--</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">Session Duration</span>
+          <span id="report-duration" class="kpi-value">00:00</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">Good Posture</span>
+          <span id="report-good" class="kpi-value text-good">0s</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">Slouching / Tilted</span>
+          <span id="report-bad" class="kpi-value text-bad">0s</span>
+        </div>
+      </div>
+
+      <div class="card advice-card">
+        <h3>Actionable Recommendation</h3>
+        <p id="report-advice"></p>
+      </div>
+
+      <div class="charts-grid">
+        <div class="card chart-card">
+          <h3>Posture Breakdown</h3>
+          <div class="chart-wrap">
+            <canvas id="chart-breakdown"></canvas>
+          </div>
+        </div>
+        <div class="card chart-card">
+          <h3>Posture per Minute</h3>
+          <div class="chart-wrap">
+            <canvas id="chart-timeline"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
