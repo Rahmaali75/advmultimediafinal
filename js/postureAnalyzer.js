@@ -3,6 +3,17 @@ import { CONFIG, SENSITIVITY_PRESETS } from "./config.js";
 const RAD_TO_DEG = 180 / Math.PI;
 
 /**
+ * Computes the trimmed mean (middle 60%) of a numeric array to reject outlier frames.
+ */
+function trimmedMean(values) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const trim = Math.floor(sorted.length * 0.2);
+  const slice = sorted.slice(trim, sorted.length - trim || sorted.length);
+  return slice.reduce((sum, v) => sum + v, 0) / slice.length;
+}
+
+/**
  * Extracts and validates only the left and right shoulder landmarks.
  * Head landmarks are intentionally excluded so natural head movement never triggers alerts.
  */
@@ -59,20 +70,24 @@ export function computeShoulderMetrics(shoulders) {
   // 3D metric shoulder metrics from hip-centered world landmarks (distance-invariant)
   let forwardLeanDeg = null;
   let worldWidthX = null;
+  let twistDeg = null;
   if (world) {
     const wy = (world.left.y + world.right.y) / 2;
     const wz = (world.left.z + world.right.z) / 2;
     // In MediaPipe world space, -y is upward and -z is toward the camera
     forwardLeanDeg = Math.atan2(-wz, -wy || 1e-6) * RAD_TO_DEG;
-    // Horizontal 3D span in meters; shrinks when shoulders roll/curl forward
+    // Horizontal 3D span in meters; shrinks when shoulders roll/curl inward
     worldWidthX = Math.abs(world.left.x - world.right.x);
+    // 3D depth twist angle when one shoulder hunches forward ahead of the other
+    twistDeg = Math.atan2(Math.abs(world.left.z - world.right.z), worldWidthX || 1e-6) * RAD_TO_DEG;
   }
 
-  return { width2D, midX, midY, tiltDeg, forwardLeanDeg, worldWidthX };
+  return { width2D, midX, midY, tiltDeg, forwardLeanDeg, worldWidthX, twistDeg };
 }
 
 /**
  * Stateful, distance-invariant shoulder posture & presence analyzer.
+ * Uses trimmed-median calibration, adaptive low-pass smoothing, and Schmitt-trigger hysteresis.
  */
 export class PostureAnalyzer {
   constructor(config = CONFIG) {
@@ -89,25 +104,23 @@ export class PostureAnalyzer {
 
   resetAll() {
     this.baseline = null;
+    this.warmupCount = 0;
     this.calibrationSamples = [];
     this.calibrationStartedAt = null;
     this.smoothed = null;
     this.absentSince = null;
     this.badPostureSince = null;
+    this.activeReasons = new Set();
   }
 
   startCalibration(now = Date.now()) {
-    this.baseline = null;
-    this.calibrationSamples = [];
+    this.resetAll();
     this.calibrationStartedAt = now;
-    this.smoothed = null;
-    this.absentSince = null;
-    this.badPostureSince = null;
   }
 
   /**
    * Collects calibration frames while the user sits upright.
-   * Returns { done, progress, timedOut, visible, baseline }.
+   * Skips initial warmup frames so the user settles after clicking, then computes a trimmed median baseline.
    */
   addCalibrationSample(landmarks, worldLandmarks = null, now = Date.now()) {
     if (this.calibrationStartedAt === null) {
@@ -137,28 +150,33 @@ export class PostureAnalyzer {
       };
     }
 
+    const warmupNeeded = this.config.CALIBRATION_WARMUP_FRAMES ?? 0;
+    if (this.warmupCount < warmupNeeded) {
+      this.warmupCount += 1;
+      return { done: false, progress: 0, timedOut: false, visible: true, baseline: null };
+    }
+
     this.calibrationSamples.push(metrics);
     const progress = Math.min(1, this.calibrationSamples.length / this.config.CALIBRATION_SAMPLES);
 
     if (this.calibrationSamples.length >= this.config.CALIBRATION_SAMPLES) {
-      const avg = (fn) =>
-        this.calibrationSamples.reduce((sum, s) => sum + fn(s), 0) / this.calibrationSamples.length;
-
-      const avgOptional = (key) => {
-        const valid = this.calibrationSamples.filter((s) => s[key] !== null);
-        return valid.length > 0 ? valid.reduce((sum, s) => sum + s[key], 0) / valid.length : null;
+      const robust = (key) => {
+        const vals = this.calibrationSamples.map((s) => s[key]).filter((v) => v !== null && v !== undefined);
+        return trimmedMean(vals);
       };
 
       this.baseline = {
-        width2D: avg((s) => s.width2D),
-        midY: avg((s) => s.midY),
-        tiltDeg: avg((s) => s.tiltDeg),
-        forwardLeanDeg: avgOptional("forwardLeanDeg"),
-        worldWidthX: avgOptional("worldWidthX"),
+        width2D: robust("width2D"),
+        midY: robust("midY"),
+        tiltDeg: robust("tiltDeg"),
+        forwardLeanDeg: robust("forwardLeanDeg"),
+        worldWidthX: robust("worldWidthX"),
+        twistDeg: robust("twistDeg"),
       };
       this.smoothed = { ...this.baseline };
       this.absentSince = null;
       this.badPostureSince = null;
+      this.activeReasons.clear();
 
       return { done: true, progress: 1, timedOut: false, visible: true, baseline: this.baseline };
     }
@@ -168,15 +186,7 @@ export class PostureAnalyzer {
 
   /**
    * Evaluates a monitoring frame against the saved personal baseline.
-   *
-   * Distance invariance:
-   * - Perspective-corrected vertical shift:
-   *     expectedMidY = 0.5 + (width2D / baseline.width2D) * (baseline.midY - 0.5)
-   *     dropRatio = (midY - expectedMidY) / width2D
-   *   Detects both downward back slouching (+dropRatio) and upward shoulder hunching (-dropRatio).
-   * - Shoulder tilt angle (tiltDeltaDeg): invariant to distance.
-   * - 3D forward upper-back bend (forwardDeltaDeg) & 3D shoulder inward curl (curlRatio):
-   *   Computed from metric worldLandmarks, invariant to camera distance.
+   * All 5 checks are distance-invariant and ignore head landmarks completely.
    */
   analyzeFrame(landmarks, worldLandmarks = null, now = Date.now()) {
     if (!this.baseline) {
@@ -189,6 +199,7 @@ export class PostureAnalyzer {
         this.absentSince = now;
       }
       this.badPostureSince = null;
+      this.activeReasons.clear();
 
       const absentMs = now - this.absentSince;
       const isAbsent = absentMs >= this.config.ABSENCE_THRESHOLD_MS;
@@ -206,12 +217,11 @@ export class PostureAnalyzer {
 
     this.absentSince = null;
     const raw = computeShoulderMetrics(shoulders);
-    const smoothed = this._smoothMetrics(raw);
+    const smoothed = this._adaptiveSmooth(raw);
 
     const scale = smoothed.width2D / this.baseline.width2D;
     const expectedMidY = 0.5 + scale * (this.baseline.midY - 0.5);
     const dropRatio = (smoothed.midY - expectedMidY) / smoothed.width2D;
-
     const tiltDeltaDeg = Math.abs(smoothed.tiltDeg - this.baseline.tiltDeg);
 
     let forwardDeltaDeg = 0;
@@ -224,20 +234,43 @@ export class PostureAnalyzer {
       curlRatio = (this.baseline.worldWidthX - smoothed.worldWidthX) / this.baseline.worldWidthX;
     }
 
-    const reasons = [];
-    if (dropRatio > this.config.SHOULDER_DROP_RATIO_THRESHOLD) {
-      reasons.push("back_slouch");
-    } else if (dropRatio < -this.config.SHOULDER_SHRUG_RATIO_THRESHOLD) {
-      reasons.push("shoulder_shrug");
+    let twistDeltaDeg = 0;
+    if (smoothed.twistDeg !== null && this.baseline.twistDeg !== null) {
+      twistDeltaDeg = Math.abs(smoothed.twistDeg - this.baseline.twistDeg);
     }
-    if (tiltDeltaDeg > this.config.SHOULDER_TILT_DEG_THRESHOLD) {
+
+    // Apply Schmitt-trigger hysteresis so borderline posture does not flicker
+    const exit = this.config.HYSTERESIS_EXIT_FACTOR ?? 0.78;
+    const check = (key, value, threshold) => {
+      const limit = this.activeReasons.has(key) ? threshold * exit : threshold;
+      if (value > limit) {
+        this.activeReasons.add(key);
+        return true;
+      }
+      this.activeReasons.delete(key);
+      return false;
+    };
+
+    const reasons = [];
+    if (check("back_slouch", dropRatio, this.config.SHOULDER_DROP_RATIO_THRESHOLD)) {
+      reasons.push("back_slouch");
+    } else if (check("shoulder_shrug", -dropRatio, this.config.SHOULDER_SHRUG_RATIO_THRESHOLD)) {
+      reasons.push("shoulder_shrug");
+    } else {
+      this.activeReasons.delete("shoulder_shrug");
+    }
+
+    if (check("shoulder_tilt", tiltDeltaDeg, this.config.SHOULDER_TILT_DEG_THRESHOLD)) {
       reasons.push("shoulder_tilt");
     }
-    if (forwardDeltaDeg > this.config.TORSO_FORWARD_DEG_THRESHOLD) {
+    if (check("forward_hunch", forwardDeltaDeg, this.config.TORSO_FORWARD_DEG_THRESHOLD)) {
       reasons.push("forward_hunch");
     }
-    if (curlRatio > this.config.SHOULDER_CURL_RATIO_THRESHOLD) {
+    if (check("shoulder_curl", curlRatio, this.config.SHOULDER_CURL_RATIO_THRESHOLD)) {
       reasons.push("shoulder_curl");
+    }
+    if (check("shoulder_twist", twistDeltaDeg, this.config.SHOULDER_TWIST_DEG_THRESHOLD)) {
+      reasons.push("shoulder_twist");
     }
 
     const isBadPosture = reasons.length > 0;
@@ -273,28 +306,43 @@ export class PostureAnalyzer {
         tiltDeltaDeg,
         forwardDeltaDeg,
         curlRatio,
+        twistDeltaDeg,
         width2D: smoothed.width2D,
         midY: smoothed.midY,
       },
     };
   }
 
-  _smoothMetrics(raw) {
+  /**
+   * Adaptive low-pass filter: smooths aggressively during tiny landmark jitter,
+   * and increases responsiveness automatically when genuine posture movement occurs.
+   */
+  _adaptiveSmooth(raw) {
     if (!this.smoothed) {
       this.smoothed = { ...raw };
       return this.smoothed;
     }
-    const a = this.config.SMOOTHING_ALPHA;
-    const lerp = (prev, curr) => prev + a * (curr - prev);
-    const lerpOpt = (prev, curr) => (prev !== null && curr !== null ? lerp(prev, curr) : curr);
+
+    const minA = this.config.SMOOTHING_MIN_ALPHA ?? 0.18;
+    const maxA = this.config.SMOOTHING_MAX_ALPHA ?? 0.58;
+
+    const blend = (prev, curr, scaleRef) => {
+      if (prev === null || prev === undefined || curr === null || curr === undefined) {
+        return curr;
+      }
+      const deltaNorm = Math.min(1, Math.abs(curr - prev) / scaleRef);
+      const alpha = minA + (maxA - minA) * deltaNorm;
+      return prev + alpha * (curr - prev);
+    };
 
     this.smoothed = {
-      width2D: lerp(this.smoothed.width2D, raw.width2D),
-      midX: lerp(this.smoothed.midX, raw.midX),
-      midY: lerp(this.smoothed.midY, raw.midY),
-      tiltDeg: lerp(this.smoothed.tiltDeg, raw.tiltDeg),
-      forwardLeanDeg: lerpOpt(this.smoothed.forwardLeanDeg, raw.forwardLeanDeg),
-      worldWidthX: lerpOpt(this.smoothed.worldWidthX, raw.worldWidthX),
+      width2D: blend(this.smoothed.width2D, raw.width2D, 0.04),
+      midX: blend(this.smoothed.midX, raw.midX, 0.04),
+      midY: blend(this.smoothed.midY, raw.midY, 0.03),
+      tiltDeg: blend(this.smoothed.tiltDeg, raw.tiltDeg, 4.0),
+      forwardLeanDeg: blend(this.smoothed.forwardLeanDeg, raw.forwardLeanDeg, 5.0),
+      worldWidthX: blend(this.smoothed.worldWidthX, raw.worldWidthX, 0.03),
+      twistDeg: blend(this.smoothed.twistDeg, raw.twistDeg, 6.0),
     };
     return this.smoothed;
   }
