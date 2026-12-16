@@ -3,7 +3,8 @@ import { CONFIG } from "./config.js";
 const VISION_BUNDLE_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs";
 
 /**
- * Wraps MediaPipe PoseLandmarker and renders a clean shoulder-only skeletal overlay.
+ * Wraps MediaPipe PoseLandmarker (full model, GPU with automatic CPU fallback)
+ * and renders a clean shoulder-only skeletal overlay.
  */
 export class PoseDetector {
   constructor() {
@@ -17,17 +18,25 @@ export class PoseDetector {
     const { FilesetResolver, PoseLandmarker } = await import(VISION_BUNDLE_URL);
     const vision = await FilesetResolver.forVisionTasks(CONFIG.MEDIAPIPE_WASM_URL);
 
-    this.landmarker = await PoseLandmarker.createFromOptions(vision, {
-      baseOptions: {
-        modelAssetPath: CONFIG.POSE_MODEL_URL,
-        delegate: "GPU",
-      },
+    const commonOptions = {
       runningMode: "VIDEO",
       numPoses: 1,
-      minPoseDetectionConfidence: 0.5,
-      minPosePresenceConfidence: 0.5,
-      minTrackingConfidence: 0.5,
-    });
+      minPoseDetectionConfidence: 0.55,
+      minPosePresenceConfidence: 0.55,
+      minTrackingConfidence: 0.55,
+    };
+
+    try {
+      this.landmarker = await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: CONFIG.POSE_MODEL_URL, delegate: "GPU" },
+        ...commonOptions,
+      });
+    } catch {
+      this.landmarker = await PoseLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: CONFIG.POSE_MODEL_URL, delegate: "CPU" },
+        ...commonOptions,
+      });
+    }
     this.ready = true;
   }
 

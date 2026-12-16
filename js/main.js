@@ -10,6 +10,7 @@ const REASON_MESSAGES = {
   shoulder_tilt: "Level your shoulders — one shoulder is leaning down",
   forward_hunch: "Pull your shoulders back — you are hunching forward",
   shoulder_curl: "Open your chest — your shoulders are curling inward",
+  shoulder_twist: "Square your shoulders — one shoulder is hunched forward",
 };
 
 class PostureGuardApp {
